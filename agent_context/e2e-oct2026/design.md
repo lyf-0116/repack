@@ -239,6 +239,13 @@ knowing about:
   `prefetchScript`/`loadScript` called directly reach `ScriptManager` again.
   The Remote chunk and Mini-app install screens label their later loads "from
   memory" for this reason.
+  `invalidateScripts(['<bareChunkId>'])` now also hits caller-prefixed
+  `uniqueId` keys (`<caller>_<scriptId>`) in the cache and in-flight tables,
+  and bumps a per-uniqueId generation so writes from loads/prefetches that
+  were already in flight are dropped instead of resurrecting deleted keys.
+  A `loadScript` joining an in-flight `prefetchScript` hands the entry over to
+  one shared load pipeline; concurrent loads join it rather than each running
+  the chunk again. The in-memory loaded-chunk caveat above is unchanged.
 - **Tapping `ScriptManager.hooks.resolve`/`hooks.load` replaces the built-in
   loop**, not decorates it — a counter tap that returns `undefined` makes the
   manager resolve nothing. Counters only tap the 4 non-owning hooks; the events

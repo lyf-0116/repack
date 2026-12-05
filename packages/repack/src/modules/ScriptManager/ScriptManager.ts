@@ -16,10 +16,18 @@ type Cache = Record<
   Pick<NormalizedScriptLocator, 'method' | 'url' | 'query' | 'headers' | 'body'>
 >;
 
-type ScriptsPromises = Record<
-  string,
-  (Promise<void> & { isPrefetch?: true }) | undefined
->;
+/**
+ * A promise stored in {@link ScriptManager.scriptsPromises}.
+ *
+ * The `isPrefetch` flag marks an in-flight prefetch entry that a `loadScript`
+ * can hand off to. The entry stays a plain `Promise` so tooling
+ * (e.g. the DevTools call tracer/inspector) can observe its state.
+ */
+type ScriptPromiseEntry = Promise<void> & {
+  isPrefetch?: boolean;
+};
+
+type ScriptsPromises = Record<string, ScriptPromiseEntry | undefined>;
 
 const DEFAULT_RESOLVER_PRIORITY = 2;
 const DEFAULT_RESOLVER_KEY = '__default__';
@@ -177,6 +185,15 @@ export class ScriptManager extends EventEmitter {
 
   protected cache: Cache = {};
   protected scriptsPromises: ScriptsPromises = {};
+  /**
+   * Monotonic invalidation generation per `uniqueId`.
+   *
+   * Every `invalidateScripts` hit on a uniqueId bumps its generation. Load and
+   * prefetch attempts capture the generation they started with; cache writes
+   * from an older generation are discarded so an in-flight attempt cannot
+   * resurrect keys that invalidation just removed.
+   */
+  protected cacheGenerations: Record<string, number> = {};
   protected cacheInitialized = false;
   protected resolvers: Array<[string, string | number, ScriptLocatorResolver]> =
     [];
@@ -354,8 +371,58 @@ export class ScriptManager extends EventEmitter {
     }
   }
 
-  protected async saveCache() {
+  /**
+   * Persists the whole cache table as a single JSON snapshot.
+   *
+   * When `cacheKey`/`generation` are provided, the write is dropped if the
+   * key has since been invalidated (its generation was bumped). This prevents
+   * a snapshot produced by a stale, in-flight attempt from serializing keys
+   * that `invalidateScripts` already removed back into storage.
+   */
+  protected async saveCache(cacheKey?: string, generation?: number) {
+    if (
+      cacheKey !== undefined &&
+      generation !== undefined &&
+      (this.cacheGenerations[cacheKey] ?? 0) !== generation
+    ) {
+      return;
+    }
+
     await this.storage?.setItem(CACHE_KEY, JSON.stringify(this.cache));
+  }
+
+  /**
+   * Checks whether a table key (`<caller>_<scriptId>` or bare `<scriptId>`)
+   * matches an id passed to {@link invalidateScripts}.
+   *
+   * Callers (chunk runtime, app buttons, DevTools) usually pass the bare
+   * script id while the cache and in-flight tables are keyed by the uniqueId
+   * that optionally includes the caller prefix.
+   */
+  protected matchesUniqueId(uniqueId: string, scriptId: string): boolean {
+    return uniqueId === scriptId || uniqueId.endsWith(`_${scriptId}`);
+  }
+
+  /**
+   * Resolves the script ids requested for invalidation to the concrete
+   * uniqueId keys currently present in the cache and in-flight tables.
+   */
+  protected resolveInvalidatedUniqueIds(scriptIds: string[]): string[] {
+    const tableKeys = [
+      ...Object.keys(this.cache),
+      ...Object.keys(this.scriptsPromises),
+    ];
+    const matched = new Set<string>();
+
+    for (const scriptId of scriptIds) {
+      for (const uniqueId of tableKeys) {
+        if (this.matchesUniqueId(uniqueId, scriptId)) {
+          matched.add(uniqueId);
+        }
+      }
+    }
+
+    return Array.from(matched);
   }
 
   protected handleError(error: any, message: string, ...args: any[]): never {
@@ -523,11 +590,18 @@ export class ScriptManager extends EventEmitter {
     return script;
   }
 
-  private async updateCache(script: Script) {
+  private async updateCache(script: Script, generation: number) {
+    const cacheKey = script.locator.uniqueId;
+
+    // A newer invalidation superseded this attempt: drop the write entirely
+    // (both the in-memory mutation and the whole-table persistence).
+    if ((this.cacheGenerations[cacheKey] ?? 0) !== generation) {
+      return;
+    }
+
     if (script.locator.fetch) {
-      const cacheKey = script.locator.uniqueId;
       this.cache[cacheKey] = script.getCacheData();
-      await this.saveCache();
+      await this.saveCache(cacheKey, generation);
     }
   }
 
@@ -560,93 +634,141 @@ export class ScriptManager extends EventEmitter {
     __webpackContext = getWebpackContext(),
     __referenceUrl?: string
   ) {
-    let options: LoadScriptOptions = {
+    const options: LoadScriptOptions = {
       scriptId: __scriptId,
       caller: __caller,
       referenceUrl: __referenceUrl,
       webpackContext: __webpackContext,
     };
 
-    let loaded = false;
-
     const uniqueId = Script.getScriptUniqueId(options.scriptId, options.caller);
+    const existingEntry = this.scriptsPromises[uniqueId];
 
-    if (this.scriptsPromises[uniqueId]) {
-      const { isPrefetch } = this.scriptsPromises[uniqueId];
-
-      // prefetch is not execute the script so we need to run loadScript if promise is for prefetch
-      if (isPrefetch) {
-        await this.scriptsPromises[uniqueId];
-      } else {
-        return this.scriptsPromises[uniqueId];
+    if (existingEntry) {
+      if (existingEntry.isPrefetch) {
+        // A prefetch for the same uniqueId is still in flight. Hand the
+        // in-flight entry over to a single shared load attempt: the load
+        // waits for the prefetch phase, then runs the execution pipeline
+        // once. Concurrent loadScript calls join the same entry instead of
+        // each registering their own and executing the chunk again.
+        return this.createLoadEntry(options, existingEntry);
       }
+
+      // An existing load attempt already owns the entry: join it.
+      return existingEntry;
     }
 
-    const loadProcess = async () => {
-      let script = await this.resolveScript(
-        options.scriptId,
-        options.caller,
-        options.webpackContext,
-        options.referenceUrl
-      );
+    return this.createLoadEntry(options);
+  }
 
+  /**
+   * Creates and registers the shared in-flight entry for a `loadScript` call.
+   *
+   * When `waitForPrefetch` is provided (the entry is taking over a prefetch),
+   * the load pipeline first waits for the prefetch phase to settle. The
+   * prefetch has already downloaded the script and written its locator cache,
+   * so the subsequent resolution marks the locator as cached (`fetch: false`)
+   * and the native side executes the downloaded file instead of fetching it
+   * again.
+   *
+   * The entry is released from {@link scriptsPromises} once the whole pipeline
+   * settles (including failure), but only if it still owns the table slot -
+   * an invalidation or a newer attempt may have replaced it in the meantime.
+   * The invalidation generation itself is intentionally left untouched here.
+   */
+  private createLoadEntry(
+    options: LoadScriptOptions,
+    waitForPrefetch?: ScriptPromiseEntry
+  ): ScriptPromiseEntry {
+    const uniqueId = Script.getScriptUniqueId(options.scriptId, options.caller);
+    const generation = this.cacheGenerations[uniqueId] ?? 0;
+    let entry: ScriptPromiseEntry;
+
+    const loadProcess = async (): Promise<void> => {
       try {
-        if (this.hookMap.beforeLoad.isUsed()) {
-          ({ options, script } = await this.hookMap.beforeLoad.promise({
-            options,
-            script,
-          }));
+        if (waitForPrefetch) {
+          // A rejected prefetch propagates here: the handoff fails and the
+          // entry is released by the finally below so a later call retries.
+          await waitForPrefetch;
         }
 
-        this.emit('loading', script.toObject());
+        let loadOptions: LoadScriptOptions = options;
+        let loaded = false;
+        let script = await this.resolveScript(
+          loadOptions.scriptId,
+          loadOptions.caller,
+          loadOptions.webpackContext,
+          loadOptions.referenceUrl
+        );
 
-        if (this.hookMap.load.isUsed()) {
-          loaded = await this.hookMap.load.promise({
-            options,
-            script,
-            loadScript: async (
-              scriptId = options.scriptId,
-              locator = script.locator
-            ) => {
-              await this.loadScriptWithRetry(scriptId, locator);
-            },
+        try {
+          if (this.hookMap.beforeLoad.isUsed()) {
+            ({ options: loadOptions, script } =
+              await this.hookMap.beforeLoad.promise({
+                options: loadOptions,
+                script,
+              }));
+          }
+
+          this.emit('loading', script.toObject());
+
+          if (this.hookMap.load.isUsed()) {
+            loaded = await this.hookMap.load.promise({
+              options: loadOptions,
+              script,
+              loadScript: async (
+                scriptId = loadOptions.scriptId,
+                locator = script.locator
+              ) => {
+                await this.loadScriptWithRetry(scriptId, locator);
+              },
+            });
+          } else {
+            await this.loadScriptWithRetry(
+              loadOptions.scriptId,
+              script.locator
+            );
+            loaded = true;
+          }
+
+          if (this.hookMap.afterLoad.isUsed()) {
+            ({ options: loadOptions, script } =
+              await this.hookMap.afterLoad.promise({
+                options: loadOptions,
+                script,
+              }));
+          }
+
+          this.emit('loaded', script.toObject());
+          await this.updateCache(script, generation);
+        } catch (error) {
+          const { code } = error as Error & { code: string };
+          loaded = await this.hookMap.errorLoad.promise({
+            options: loadOptions,
+            error: error as Error,
           });
-        } else {
-          await this.loadScriptWithRetry(options.scriptId, script.locator);
-          loaded = true;
-        }
-
-        if (this.hookMap.afterLoad.isUsed()) {
-          ({ options, script } = await this.hookMap.afterLoad.promise({
-            options,
-            script,
-          }));
-        }
-
-        this.emit('loaded', script.toObject());
-        await this.updateCache(script);
-      } catch (error) {
-        const { code } = error as Error & { code: string };
-        loaded = await this.hookMap.errorLoad.promise({
-          options,
-          error: error as Error,
-        });
-        if (!loaded) {
-          this.handleError(
-            error,
-            '[ScriptManager] Failed to load script:',
-            code ? `[${code}]` : '',
-            script.toObject()
-          );
+          if (!loaded) {
+            this.handleError(
+              error,
+              '[ScriptManager] Failed to load script:',
+              code ? `[${code}]` : '',
+              script.toObject()
+            );
+          }
         }
       } finally {
-        // should delete script promise even script failed
-        delete this.scriptsPromises[uniqueId];
+        // Release the entry on both success and failure, but never remove a
+        // newer entry that took over the slot (e.g. after invalidation).
+        if (this.scriptsPromises[uniqueId] === entry) {
+          delete this.scriptsPromises[uniqueId];
+        }
       }
     };
 
-    this.scriptsPromises[uniqueId] = loadProcess();
-    return this.scriptsPromises[uniqueId];
+    entry = loadProcess() as ScriptPromiseEntry;
+    entry.isPrefetch = false;
+    this.scriptsPromises[uniqueId] = entry;
+    return entry;
   }
 
   /**
@@ -707,35 +829,49 @@ export class ScriptManager extends EventEmitter {
     if (this.scriptsPromises[uniqueId]) {
       return this.scriptsPromises[uniqueId];
     }
-    const loadProcess = async () => {
-      const script = await this.resolveScript(
-        scriptId,
-        caller,
-        webpackContext,
-        referenceUrl
-      );
 
+    const generation = this.cacheGenerations[uniqueId] ?? 0;
+    let entry: ScriptPromiseEntry;
+
+    const prefetchProcess = async (): Promise<void> => {
       try {
-        this.emit('prefetching', script.toObject());
-        await this.nativeScriptManager.prefetchScript(scriptId, script.locator);
-        await this.updateCache(script);
-      } catch (error) {
-        const { code } = error as Error & { code: string };
-        this.handleError(
-          error,
-          '[ScriptManager] Failed to prefetch script:',
-          code ? `[${code}]` : '',
-          script.toObject()
+        const script = await this.resolveScript(
+          scriptId,
+          caller,
+          webpackContext,
+          referenceUrl
         );
+
+        try {
+          this.emit('prefetching', script.toObject());
+          await this.nativeScriptManager.prefetchScript(
+            scriptId,
+            script.locator
+          );
+          await this.updateCache(script, generation);
+        } catch (error) {
+          const { code } = error as Error & { code: string };
+          this.handleError(
+            error,
+            '[ScriptManager] Failed to prefetch script:',
+            code ? `[${code}]` : '',
+            script.toObject()
+          );
+        }
       } finally {
-        // should delete script promise even script failed
-        delete this.scriptsPromises[uniqueId];
+        // Release the entry on success and failure. If a loadScript took the
+        // entry over via handoff, the slot now points at the load entry and
+        // must not be deleted here.
+        if (this.scriptsPromises[uniqueId] === entry) {
+          delete this.scriptsPromises[uniqueId];
+        }
       }
     };
 
-    this.scriptsPromises[uniqueId] = loadProcess();
-    this.scriptsPromises[uniqueId].isPrefetch = true;
-    return this.scriptsPromises[uniqueId];
+    entry = prefetchProcess() as ScriptPromiseEntry;
+    entry.isPrefetch = true;
+    this.scriptsPromises[uniqueId] = entry;
+    return entry;
   }
 
   /**
@@ -746,6 +882,11 @@ export class ScriptManager extends EventEmitter {
    * Use `ScriptManager.shared.on('invalidated', (scriptIds) => { })` to listen for when
    * the invalidation completes.
    *
+   * The ids are matched against the cache and in-flight tables by `uniqueId`:
+   * a bare script id (`'miniApp'`) also hits caller-prefixed keys such as
+   * `'main_miniApp'`. Each hit stamps a new invalidation generation, so cache
+   * writes from attempts already in flight are discarded.
+   *
    * @param scriptIds Array of script ids to clear from cache and remove from filesystem.
    * @returns Array of script ids that were invalidated.
    */
@@ -753,10 +894,29 @@ export class ScriptManager extends EventEmitter {
     try {
       await this.initCache();
 
+      // The event/return payload keeps the requested ids (or all cached
+      // uniqueIds when nothing was passed) for backwards compatibility.
       const ids = scriptIds.length ? scriptIds : Object.keys(this.cache);
-      ids.forEach((scriptId) => {
-        delete this.cache[scriptId];
-        delete this.scriptsPromises[scriptId];
+
+      // Tables are keyed by uniqueId (`<caller>_<scriptId>`), whereas callers
+      // pass bare script ids. Resolve every requested id to the uniqueId
+      // entries it actually hits and invalidate those.
+      const uniqueIds = scriptIds.length
+        ? this.resolveInvalidatedUniqueIds(scriptIds)
+        : Array.from(
+            new Set([
+              ...Object.keys(this.cache),
+              ...Object.keys(this.scriptsPromises),
+            ])
+          );
+
+      uniqueIds.forEach((uniqueId) => {
+        // Stamp a new generation: in-flight attempts that captured the older
+        // generation drop their updateCache/saveCache writes.
+        this.cacheGenerations[uniqueId] =
+          (this.cacheGenerations[uniqueId] ?? 0) + 1;
+        delete this.cache[uniqueId];
+        delete this.scriptsPromises[uniqueId];
       });
 
       await this.saveCache();
