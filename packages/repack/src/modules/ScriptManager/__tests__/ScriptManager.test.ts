@@ -74,6 +74,12 @@ class ScriptLoaderError extends Error {
   }
 }
 
+const flushMicrotasks = async (rounds = 5) => {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+  }
+};
+
 beforeEach(() => {
   ScriptManager.init();
 
@@ -1049,6 +1055,130 @@ describe('ScriptManagerAPI', () => {
     expect(spy.mock.lastCall?.[1].fetch).toBe(true);
 
     spy.mockRestore();
+  });
+
+  it('should evaluate a script only once when prefetch and load race concurrently', async () => {
+    const loadSpy = jest.spyOn(NativeScriptManager, 'loadScript');
+    const prefetchSpy = jest.spyOn(NativeScriptManager, 'prefetchScript');
+
+    ScriptManager.shared.addResolver(async (scriptId) => ({
+      url: Script.getRemoteURL(scriptId),
+      cache: true,
+    }));
+
+    let resolveNativeCall: (value: null) => void = () => {};
+    const nativeCall = new Promise<null>((resolve) => {
+      resolveNativeCall = resolve;
+    });
+    loadSpy.mockReturnValue(nativeCall);
+    prefetchSpy.mockReturnValue(nativeCall);
+
+    const prefetch = ScriptManager.shared.prefetchScript('miniApp');
+    const load = ScriptManager.shared.loadScript('miniApp');
+
+    await flushMicrotasks();
+
+    // Both operations are in flight before the native download settles.
+    expect(NativeScriptManager.prefetchScript).toHaveBeenCalledTimes(1);
+    expect(NativeScriptManager.loadScript).not.toHaveBeenCalled();
+
+    resolveNativeCall(null);
+    await Promise.all([prefetch, load]);
+
+    expect(NativeScriptManager.prefetchScript).toHaveBeenCalledTimes(1);
+    expect(NativeScriptManager.loadScript).toHaveBeenCalledTimes(1);
+
+    loadSpy.mockRestore();
+    prefetchSpy.mockRestore();
+  });
+
+  it('should join the same in-flight load for concurrent callers', async () => {
+    const spy = jest.spyOn(NativeScriptManager, 'loadScript');
+
+    ScriptManager.shared.addResolver(async (scriptId) => ({
+      url: Script.getRemoteURL(scriptId),
+      cache: true,
+    }));
+
+    let resolveNativeLoad: (value: null) => void = () => {};
+    spy.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveNativeLoad = resolve;
+        })
+    );
+
+    const firstLoad = ScriptManager.shared.loadScript('miniApp');
+    const secondLoad = ScriptManager.shared.loadScript('miniApp');
+
+    await flushMicrotasks();
+
+    expect(NativeScriptManager.loadScript).toHaveBeenCalledTimes(1);
+
+    resolveNativeLoad(null);
+    await Promise.all([firstLoad, secondLoad]);
+
+    expect(NativeScriptManager.loadScript).toHaveBeenCalledTimes(1);
+
+    spy.mockRestore();
+  });
+
+  it('should not serve a rejected in-flight promise after a failed load', async () => {
+    const spy = jest.spyOn(NativeScriptManager, 'loadScript');
+
+    ScriptManager.shared.addResolver(async (scriptId) => ({
+      url: Script.getRemoteURL(scriptId),
+      cache: true,
+    }));
+
+    spy
+      .mockRejectedValueOnce(
+        new ScriptLoaderError('network down', 'NetworkFailure')
+      )
+      .mockResolvedValueOnce(null);
+
+    await expect(ScriptManager.shared.loadScript('miniApp')).rejects.toThrow(
+      'network down'
+    );
+
+    // The retry must start a fresh native load instead of replaying
+    // the stored rejection, and its result connects to the shared singletons.
+    await expect(
+      ScriptManager.shared.loadScript('miniApp')
+    ).resolves.toBeUndefined();
+
+    expect(NativeScriptManager.loadScript).toHaveBeenCalledTimes(2);
+
+    spy.mockRestore();
+  });
+
+  it('should retry a load that joined a failed prefetch', async () => {
+    const prefetchSpy = jest.spyOn(NativeScriptManager, 'prefetchScript');
+    const loadSpy = jest.spyOn(NativeScriptManager, 'loadScript');
+
+    ScriptManager.shared.addResolver(async (scriptId) => ({
+      url: Script.getRemoteURL(scriptId),
+      cache: true,
+    }));
+
+    prefetchSpy.mockRejectedValueOnce(
+      new ScriptLoaderError('network down', 'NetworkFailure')
+    );
+    loadSpy.mockResolvedValueOnce(null);
+
+    await expect(
+      ScriptManager.shared.prefetchScript('miniApp')
+    ).rejects.toThrow('network down');
+
+    await expect(
+      ScriptManager.shared.loadScript('miniApp')
+    ).resolves.toBeUndefined();
+
+    expect(NativeScriptManager.prefetchScript).toHaveBeenCalledTimes(1);
+    expect(NativeScriptManager.loadScript).toHaveBeenCalledTimes(1);
+
+    prefetchSpy.mockRestore();
+    loadSpy.mockRestore();
   });
 });
 

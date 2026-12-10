@@ -45,6 +45,13 @@ declare namespace RepackRuntimeGlobals {
         import('../modules/ScriptManager/types.js').ScriptLocatorResolver,
         { key?: string },
       ][];
+      containerInit?: Record<string, Promise<void> | undefined>;
+      federationState?: {
+        sharing: Record<string, Promise<void> | undefined>;
+        containerLoad: Record<string, Promise<void> | undefined>;
+        containerInit: Record<string, Promise<void> | undefined>;
+      };
+      loadEntryPromises?: Map<string, Promise<unknown>>;
     };
   }
 

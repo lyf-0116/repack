@@ -1,4 +1,31 @@
 import { ScriptManager } from './ScriptManager.js';
+import {
+  assertSingletonVersionsSatisfied,
+  type ShareScope,
+} from './shareScope.js';
+
+interface FederationSingleFlightState {
+  sharing: Record<string, Promise<void> | undefined>;
+  containerLoad: Record<string, Promise<void> | undefined>;
+  containerInit: Record<string, Promise<void> | undefined>;
+}
+
+function getSingleFlightState(): FederationSingleFlightState {
+  const shared = __webpack_require__.repack
+    .shared as typeof __webpack_require__.repack.shared & {
+    federationState?: FederationSingleFlightState;
+  };
+
+  if (!shared.federationState) {
+    shared.federationState = {
+      sharing: {},
+      containerLoad: {},
+      containerInit: {},
+    };
+  }
+
+  return shared.federationState;
+}
 
 /**
  * Namespace for runtime utilities for Module Federation.
@@ -231,6 +258,87 @@ export namespace Federated {
   declare let __webpack_share_scopes__: Record<string, any>;
   declare let self: Record<string, any>;
 
+  function initializeShareScope(scope: string): Promise<void> {
+    if (!__webpack_share_scopes__[scope]) {
+      __webpack_share_scopes__[scope] = {} as ShareScope;
+    }
+
+    const shareScope = __webpack_share_scopes__[scope];
+    const { sharing: sharingInitPromises } = getSingleFlightState();
+
+    if (!sharingInitPromises[scope]) {
+      // Initializes the share scope.
+      // This fills it with known provided modules from this build and all remotes.
+      sharingInitPromises[scope] = __webpack_init_sharing__(scope)
+        .then(() => {
+          shareScope.__isInitialized = true;
+        })
+        .catch((error) => {
+          delete sharingInitPromises[scope];
+          throw error;
+        });
+    }
+
+    return sharingInitPromises[scope]!;
+  }
+
+  function loadContainer(containerName: string): Promise<void> {
+    if (self[containerName]) {
+      return Promise.resolve();
+    }
+
+    const { containerLoad: containerLoadPromises } = getSingleFlightState();
+
+    if (!containerLoadPromises[containerName]) {
+      containerLoadPromises[containerName] = ScriptManager.shared
+        .loadScript(containerName)
+        .catch((error) => {
+          // Do not cache a failed load: a retry after a network failure must
+          // re-download and connect the container to the shared singletons.
+          delete containerLoadPromises[containerName];
+          throw error;
+        });
+    }
+
+    return containerLoadPromises[containerName]!;
+  }
+
+  function initializeContainer(
+    containerName: string,
+    scope: string
+  ): Promise<void> {
+    const { containerInit: containerInitPromises } = getSingleFlightState();
+
+    if (!containerInitPromises[containerName]) {
+      const shareScope = __webpack_share_scopes__[scope];
+
+      containerInitPromises[containerName] = Promise.resolve()
+        .then(() => {
+          assertSingletonVersionsSatisfied(shareScope, containerName);
+
+          const container = self[containerName];
+
+          if (!container.__isInitialized) {
+            container.__isInitialized = true;
+            // Initialize the container, it may provide shared modules
+            return container.init(shareScope);
+          }
+        })
+        .catch((error) => {
+          // Allow re-running init after a failed attempt instead of leaving
+          // the container permanently marked as initialized.
+          const container = self[containerName];
+          if (container) {
+            container.__isInitialized = false;
+          }
+          delete containerInitPromises[containerName];
+          throw error;
+        });
+    }
+
+    return containerInitPromises[containerName]!;
+  }
+
   /**
    * @deprecated
    *
@@ -266,29 +374,17 @@ export namespace Federated {
     module: string,
     scope = 'default'
   ): Promise<Exports> {
-    if (!__webpack_share_scopes__[scope]?.__isInitialized) {
-      // Initializes the share scope.
-      // This fills it with known provided modules from this build and all remotes.
-      await __webpack_init_sharing__(scope);
-      __webpack_share_scopes__[scope].__isInitialized = true;
-    }
+    // Each step is single-flighted: two entries tapping into the same
+    // container concurrently (e.g. prefetch + navigation) must observe the
+    // same initialization promise rather than a half-ready share scope.
+    await initializeShareScope(scope);
+    await loadContainer(containerName);
+    await initializeContainer(containerName, scope);
 
     // Do not use `const container = self[containerName];` here. Once container is loaded
     // `container` reference is not updated, so `container.__isInitialized`
     // will crash the application, because of reading property from `undefined`.
-    if (!self[containerName]) {
-      // Download and execute container
-      await ScriptManager.shared.loadScript(containerName);
-    }
-
     const container = self[containerName];
-
-    if (!container.__isInitialized) {
-      container.__isInitialized = true;
-      // Initialize the container, it may provide shared modules
-      await container.init(__webpack_share_scopes__[scope]);
-    }
-
     const factory = await container.get(module);
     const exports = factory();
     return exports;

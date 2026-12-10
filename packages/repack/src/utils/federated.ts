@@ -157,20 +157,32 @@ export namespace Federated {
       : '';
 
     return dedent`promise new Promise((resolve, reject) => {
+      var __repackContainerInit = __webpack_require__.repack.shared.containerInit;
+      if (!__repackContainerInit) {
+        __repackContainerInit = __webpack_require__.repack.shared.containerInit = {};
+      }
+
       function resolveRemote() {
         resolve({
           get: (request) => {
             return self.${remoteName}.get(request);
           },
           init: (arg) => {
-            if (!self.${remoteName}.__isInitialized) {
-              try {
-                self.${remoteName}.__isInitialized = true;
-                return self.${remoteName}.init(arg);
-              } catch (e) {
-                console.log('[Repack/Federated] Remote container ${remoteName} already initialized.');
-              }
+            if (!__repackContainerInit['${remoteName}']) {
+              __repackContainerInit['${remoteName}'] = Promise.resolve()
+                .then(function () {
+                  if (!self.${remoteName}.__isInitialized) {
+                    self.${remoteName}.__isInitialized = true;
+                    return self.${remoteName}.init(arg);
+                  }
+                })
+                .catch(function (error) {
+                  self.${remoteName}.__isInitialized = false;
+                  delete __repackContainerInit['${remoteName}'];
+                  throw error;
+                });
             }
+            return __repackContainerInit['${remoteName}'];
           }
         });
       }

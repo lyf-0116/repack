@@ -21,6 +21,15 @@ type ScriptsPromises = Record<
   (Promise<void> & { isPrefetch?: true }) | undefined
 >;
 
+interface InFlightEntry {
+  promise: Promise<void>;
+  isPrefetch: boolean;
+  scriptId: string;
+  caller?: string;
+}
+
+type InFlightRegistry = Record<string, InFlightEntry | undefined>;
+
 const DEFAULT_RESOLVER_PRIORITY = 2;
 const DEFAULT_RESOLVER_KEY = '__default__';
 
@@ -177,6 +186,12 @@ export class ScriptManager extends EventEmitter {
 
   protected cache: Cache = {};
   protected scriptsPromises: ScriptsPromises = {};
+  /**
+   * In-flight operations keyed by script id, independent of the caller.
+   * Allows a prefetch and a load of the same script to join the same
+   * download instead of evaluating the container twice.
+   */
+  protected inFlights: InFlightRegistry = {};
   protected cacheInitialized = false;
   protected resolvers: Array<[string, string | number, ScriptLocatorResolver]> =
     [];
@@ -356,6 +371,45 @@ export class ScriptManager extends EventEmitter {
 
   protected async saveCache() {
     await this.storage?.setItem(CACHE_KEY, JSON.stringify(this.cache));
+  }
+
+  /**
+   * Looks up an in-flight operation for the same script id, regardless of
+   * which caller requested it. A prefetch and a load targeting the same
+   * physical script must never run two downloads/evaluations concurrently.
+   */
+  protected findInFlight(scriptId: string): InFlightEntry | undefined {
+    return Object.values(this.inFlights).find(
+      (entry): entry is InFlightEntry => !!entry && entry.scriptId === scriptId
+    );
+  }
+
+  /**
+   * Registers an in-flight operation. The entry is removed as soon as the
+   * operation settles, so a failure is retryable immediately instead of
+   * serving a stale rejected promise to later callers.
+   */
+  protected trackInFlight(
+    uniqueId: string,
+    entry: Omit<InFlightEntry, 'isPrefetch'> & { isPrefetch?: boolean }
+  ): InFlightEntry {
+    const tracked: InFlightEntry = {
+      promise: entry.promise,
+      isPrefetch: entry.isPrefetch ?? false,
+      scriptId: entry.scriptId,
+      caller: entry.caller,
+    };
+
+    this.inFlights[uniqueId] = tracked;
+    tracked.promise
+      .catch(() => {})
+      .then(() => {
+        if (this.inFlights[uniqueId] === tracked) {
+          delete this.inFlights[uniqueId];
+        }
+      });
+
+    return tracked;
   }
 
   protected handleError(error: any, message: string, ...args: any[]): never {
@@ -571,14 +625,17 @@ export class ScriptManager extends EventEmitter {
 
     const uniqueId = Script.getScriptUniqueId(options.scriptId, options.caller);
 
-    if (this.scriptsPromises[uniqueId]) {
-      const { isPrefetch } = this.scriptsPromises[uniqueId];
+    const inFlight =
+      this.inFlights[uniqueId] ?? this.findInFlight(options.scriptId);
 
-      // prefetch is not execute the script so we need to run loadScript if promise is for prefetch
-      if (isPrefetch) {
-        await this.scriptsPromises[uniqueId];
-      } else {
-        return this.scriptsPromises[uniqueId];
+    if (inFlight) {
+      // Wait for the in-flight operation to settle. When it is a prefetch,
+      // the file is already downloaded so the subsequent load is served
+      // from the native cache and only evaluates the script once.
+      await inFlight.promise;
+
+      if (!inFlight.isPrefetch) {
+        return inFlight.promise;
       }
     }
 
@@ -645,8 +702,15 @@ export class ScriptManager extends EventEmitter {
       }
     };
 
-    this.scriptsPromises[uniqueId] = loadProcess();
-    return this.scriptsPromises[uniqueId];
+    const promise = loadProcess();
+    this.scriptsPromises[uniqueId] = promise;
+    this.trackInFlight(uniqueId, {
+      promise,
+      scriptId: options.scriptId,
+      caller: options.caller,
+    });
+
+    return promise;
   }
 
   /**
@@ -704,9 +768,15 @@ export class ScriptManager extends EventEmitter {
     referenceUrl?: string
   ) {
     const uniqueId = Script.getScriptUniqueId(scriptId, caller);
-    if (this.scriptsPromises[uniqueId]) {
-      return this.scriptsPromises[uniqueId];
+
+    const inFlight = this.inFlights[uniqueId] ?? this.findInFlight(scriptId);
+
+    if (inFlight) {
+      // Join the existing operation: never run a second download for the
+      // same script, and a load doubles as a prefetch since its result is cached.
+      return inFlight.promise;
     }
+
     const loadProcess = async () => {
       const script = await this.resolveScript(
         scriptId,
@@ -733,9 +803,17 @@ export class ScriptManager extends EventEmitter {
       }
     };
 
-    this.scriptsPromises[uniqueId] = loadProcess();
-    this.scriptsPromises[uniqueId].isPrefetch = true;
-    return this.scriptsPromises[uniqueId];
+    const promise = loadProcess();
+    this.scriptsPromises[uniqueId] = Object.assign(promise, {
+      isPrefetch: true as const,
+    });
+    this.trackInFlight(uniqueId, {
+      promise,
+      isPrefetch: true,
+      scriptId,
+      caller,
+    });
+    return this.scriptsPromises[uniqueId]!;
   }
 
   /**
@@ -757,6 +835,7 @@ export class ScriptManager extends EventEmitter {
       ids.forEach((scriptId) => {
         delete this.cache[scriptId];
         delete this.scriptsPromises[scriptId];
+        delete this.inFlights[scriptId];
       });
 
       await this.saveCache();
